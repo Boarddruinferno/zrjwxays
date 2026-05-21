@@ -245,7 +245,7 @@ if (isset($_POST['action'])) {
 
     // ASK AI (LOGIC PERFECTION)
     if ($action === 'ask') {
-        $q = $_POST['question'];
+        $q = $db->real_escape_string($_POST['question']);
         
         // 1. Промпт
         $sys_p = "";

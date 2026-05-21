@@ -368,6 +368,14 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !isset($_POST['action'])) {
 
 $action = $_POST['action'];
 
+// --- Проверка аутентификации для админских действий ---
+$publicActions = ['ask', 'get_settings'];
+if (!in_array($action, $publicActions, true)) {
+    if (!isset($_SESSION['auth']) || !$_SESSION['auth']) {
+        safeJsonExit(['status' => 'error', 'message' => 'Unauthorized'], 403);
+    }
+}
+
 // --- СОХРАНЕНИЕ НАСТРОЕК ---
 if ($action === 'save_settings') {
     $category     = normalizeCategory($_POST['category'] ?? '');

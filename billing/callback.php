@@ -103,7 +103,7 @@ try {
     $stmtBalance = $pdo->prepare(
         "UPDATE users SET balance = balance + ? WHERE id = ?"
     );
-    $stmtBalance->execute([(float)$mntAmount, $transaction['user_id']]);
+    $stmtBalance->execute([(float)$transaction['amount'], $transaction['user_id']]);
 
     // Обновляем статус транзакции
     $stmtTx = $pdo->prepare(
