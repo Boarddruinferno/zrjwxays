@@ -368,7 +368,23 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !isset($_POST['action'])) {
 
 $action = $_POST['action'];
 
-// --- Проверка аутентификации для админских действий ---
+// --- Хелперы авторизации ---
+function getSessionUserId(): int {
+    return (int)($_SESSION['user_id'] ?? 0);
+}
+
+function isAdmin(): bool {
+    return !empty($_SESSION['is_admin']);
+}
+
+function getEffectiveUserId(): int {
+    if (isAdmin() && !empty($_POST['user_id'])) {
+        return (int)$_POST['user_id'];
+    }
+    return getSessionUserId();
+}
+
+// --- Проверка аутентификации ---
 $publicActions = ['ask', 'get_settings'];
 if (!in_array($action, $publicActions, true)) {
     if (!isset($_SESSION['auth']) || !$_SESSION['auth']) {
@@ -376,10 +392,234 @@ if (!in_array($action, $publicActions, true)) {
     }
 }
 
+$superAdminActions = ['list_clients', 'create_client', 'update_client', 'delete_client', 'admin_topup'];
+if (in_array($action, $superAdminActions, true)) {
+    if (!isAdmin()) {
+        safeJsonExit(['status' => 'error', 'message' => 'Admin access required'], 403);
+    }
+}
+
+// =========================================================================
+// УПРАВЛЕНИЕ КЛИЕНТАМИ (Суперадмин)
+// =========================================================================
+
+if ($action === 'list_clients') {
+    $stmt = $pdo->query(
+        "SELECT u.id, u.username, u.balance, u.created_at,
+                (SELECT COUNT(*) FROM ai_category_settings WHERE user_id = u.id) as categories_count,
+                (SELECT COALESCE(SUM(cost_rub), 0) FROM token_usage WHERE user_id = u.id) as total_spent
+         FROM users u WHERE u.is_admin = 0 ORDER BY u.created_at DESC"
+    );
+    safeJsonExit($stmt->fetchAll());
+}
+
+if ($action === 'create_client') {
+    $username = trim($_POST['username'] ?? '');
+    $password = $_POST['password'] ?? '';
+    if (empty($username) || empty($password)) {
+        safeJsonExit(['status' => 'error', 'message' => 'Логин и пароль обязательны'], 400);
+    }
+    if (mb_strlen($password) < 4) {
+        safeJsonExit(['status' => 'error', 'message' => 'Пароль минимум 4 символа'], 400);
+    }
+    $check = $pdo->prepare('SELECT id FROM users WHERE username = ?');
+    $check->execute([$username]);
+    if ($check->fetch()) {
+        safeJsonExit(['status' => 'error', 'message' => 'Пользователь с таким логином уже существует'], 409);
+    }
+    $hash = password_hash($password, PASSWORD_BCRYPT);
+    $stmt = $pdo->prepare(
+        'INSERT INTO users (username, password_hash, balance, is_admin) VALUES (?, ?, 0.0000, 0)'
+    );
+    $stmt->execute([$username, $hash]);
+    $newId = $pdo->lastInsertId();
+    safeJsonExit(['status' => 'success', 'message' => 'Клиент создан', 'user_id' => (int)$newId]);
+}
+
+if ($action === 'update_client') {
+    $clientId = (int)($_POST['client_id'] ?? 0);
+    if ($clientId <= 0) safeJsonExit(['status' => 'error', 'message' => 'client_id обязателен'], 400);
+    $fields = [];
+    $params = [];
+    if (!empty($_POST['new_password'])) {
+        $fields[] = 'password_hash = ?';
+        $params[] = password_hash($_POST['new_password'], PASSWORD_BCRYPT);
+    }
+    if (isset($_POST['new_username'])) {
+        $check = $pdo->prepare('SELECT id FROM users WHERE username = ? AND id != ?');
+        $check->execute([$_POST['new_username'], $clientId]);
+        if ($check->fetch()) {
+            safeJsonExit(['status' => 'error', 'message' => 'Логин занят'], 409);
+        }
+        $fields[] = 'username = ?';
+        $params[] = $_POST['new_username'];
+    }
+    if (empty($fields)) {
+        safeJsonExit(['status' => 'error', 'message' => 'Нечего обновлять'], 400);
+    }
+    $params[] = $clientId;
+    $pdo->prepare('UPDATE users SET ' . implode(', ', $fields) . ' WHERE id = ? AND is_admin = 0')->execute($params);
+    safeJsonExit(['status' => 'success', 'message' => 'Клиент обновлён']);
+}
+
+if ($action === 'delete_client') {
+    $clientId = (int)($_POST['client_id'] ?? 0);
+    if ($clientId <= 0) safeJsonExit(['status' => 'error', 'message' => 'client_id обязателен'], 400);
+    $pdo->beginTransaction();
+    try {
+        $pdo->prepare('DELETE FROM ai_knowledge_base WHERE user_id = ?')->execute([$clientId]);
+        $pdo->prepare('DELETE FROM ai_memory WHERE user_id = ?')->execute([$clientId]);
+        $pdo->prepare('DELETE FROM pending_memory WHERE user_id = ?')->execute([$clientId]);
+        $pdo->prepare('DELETE FROM token_usage WHERE user_id = ?')->execute([$clientId]);
+        $pdo->prepare('DELETE FROM payment_transactions WHERE user_id = ?')->execute([$clientId]);
+        $pdo->prepare('DELETE FROM qdrant_sync_log WHERE user_id = ?')->execute([$clientId]);
+        $pdo->prepare('DELETE FROM ai_category_settings WHERE user_id = ?')->execute([$clientId]);
+        $pdo->prepare('DELETE FROM users WHERE id = ? AND is_admin = 0')->execute([$clientId]);
+        $pdo->commit();
+    } catch (Exception $e) {
+        $pdo->rollBack();
+        safeJsonExit(['status' => 'error', 'message' => 'Ошибка удаления: ' . $e->getMessage()], 500);
+    }
+    safeJsonExit(['status' => 'success', 'message' => 'Клиент и все его данные удалены']);
+}
+
+if ($action === 'admin_topup') {
+    $clientId = (int)($_POST['client_id'] ?? 0);
+    $amount   = (float)($_POST['amount'] ?? 0);
+    if ($clientId <= 0 || $amount <= 0) {
+        safeJsonExit(['status' => 'error', 'message' => 'client_id и amount обязательны'], 400);
+    }
+    addBalance($pdo, $clientId, $amount);
+    $newBalance = getUserBalance($pdo, $clientId);
+    $pdo->prepare(
+        "INSERT INTO payment_transactions (user_id, transaction_id, amount, status, completed_at)
+         VALUES (?, ?, ?, 'completed', NOW())"
+    )->execute([$clientId, 'admin_topup_' . time() . '_' . $clientId, $amount]);
+    safeJsonExit(['status' => 'success', 'message' => 'Баланс пополнен', 'new_balance' => $newBalance]);
+}
+
+// =========================================================================
+// ДАШБОРД, ИСТОРИЯ, КАТЕГОРИИ (Для авторизованных)
+// =========================================================================
+
+if ($action === 'get_dashboard') {
+    $userId = isAdmin() ? (int)($_POST['client_id'] ?? getSessionUserId()) : getSessionUserId();
+    $balance = getUserBalance($pdo, $userId);
+
+    $stmtToday = $pdo->prepare(
+        "SELECT COUNT(*) as requests, COALESCE(SUM(cost_rub), 0) as spent,
+                COALESCE(SUM(input_tokens + output_tokens), 0) as tokens
+         FROM token_usage WHERE user_id = ? AND DATE(created_at) = CURDATE()"
+    );
+    $stmtToday->execute([$userId]);
+    $today = $stmtToday->fetch();
+
+    $stmtMonth = $pdo->prepare(
+        "SELECT COUNT(*) as requests, COALESCE(SUM(cost_rub), 0) as spent,
+                COALESCE(SUM(input_tokens + output_tokens), 0) as tokens
+         FROM token_usage WHERE user_id = ? AND YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE())"
+    );
+    $stmtMonth->execute([$userId]);
+    $month = $stmtMonth->fetch();
+
+    $stmtTotal = $pdo->prepare(
+        "SELECT COALESCE(SUM(cost_rub), 0) as total_spent, COALESCE(SUM(input_tokens + output_tokens), 0) as total_tokens
+         FROM token_usage WHERE user_id = ?"
+    );
+    $stmtTotal->execute([$userId]);
+    $total = $stmtTotal->fetch();
+
+    $stmtCats = $pdo->prepare('SELECT COUNT(*) as cnt FROM ai_category_settings WHERE user_id = ?');
+    $stmtCats->execute([$userId]);
+    $cats = $stmtCats->fetch();
+
+    safeJsonExit([
+        'balance'       => round((float)$balance, 4),
+        'categories'    => (int)$cats['cnt'],
+        'today'         => $today,
+        'month'         => $month,
+        'total_spent'   => round((float)$total['total_spent'], 4),
+        'total_tokens'  => (int)$total['total_tokens'],
+    ]);
+}
+
+if ($action === 'get_token_history') {
+    $userId = isAdmin() ? (int)($_POST['client_id'] ?? getSessionUserId()) : getSessionUserId();
+    $limit  = min((int)($_POST['limit'] ?? 50), 200);
+    $offset = (int)($_POST['offset'] ?? 0);
+    $stmt = $pdo->prepare(
+        "SELECT id, category, request_type, model_used, input_tokens, output_tokens, cost_rub, created_at
+         FROM token_usage WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?"
+    );
+    $stmt->execute([$userId, $limit, $offset]);
+    $rows = $stmt->fetchAll();
+
+    $stmtCount = $pdo->prepare('SELECT COUNT(*) as total FROM token_usage WHERE user_id = ?');
+    $stmtCount->execute([$userId]);
+    $total = $stmtCount->fetch();
+
+    safeJsonExit(['rows' => $rows, 'total' => (int)$total['total']]);
+}
+
+if ($action === 'get_payment_history') {
+    $userId = isAdmin() ? (int)($_POST['client_id'] ?? getSessionUserId()) : getSessionUserId();
+    $stmt = $pdo->prepare(
+        "SELECT id, transaction_id, amount, currency, status, created_at, completed_at
+         FROM payment_transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 100"
+    );
+    $stmt->execute([$userId]);
+    safeJsonExit($stmt->fetchAll());
+}
+
+if ($action === 'list_categories') {
+    $userId = isAdmin() ? (int)($_POST['client_id'] ?? getSessionUserId()) : getSessionUserId();
+    $sql = "SELECT s.*, (SELECT COUNT(*) FROM ai_knowledge_base k WHERE k.category = s.category AND k.user_id = s.user_id) as files_count
+            FROM ai_category_settings s";
+    if (!isAdmin() || !empty($_POST['client_id'])) {
+        $sql .= ' WHERE s.user_id = ? ORDER BY s.category';
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute([$userId]);
+    } else {
+        $sql .= ' ORDER BY s.user_id, s.category';
+        $stmt = $pdo->query($sql);
+    }
+    $rows = $stmt->fetchAll();
+    if (isAdmin() && empty($_POST['client_id'])) {
+        $userMap = [];
+        $uStmt = $pdo->query('SELECT id, username FROM users');
+        foreach ($uStmt->fetchAll() as $u) $userMap[$u['id']] = $u['username'];
+        foreach ($rows as &$r) $r['owner_name'] = $userMap[$r['user_id']] ?? 'unknown';
+    }
+    safeJsonExit($rows);
+}
+
+if ($action === 'init_client_topup') {
+    $userId = getSessionUserId();
+    $amount = (float)($_POST['amount'] ?? 0);
+    if ($amount < 100) {
+        safeJsonExit(['status' => 'error', 'message' => 'Минимальная сумма 100 рублей'], 400);
+    }
+    $transactionId = 'bot_' . time() . '_' . $userId;
+    $pdo->prepare(
+        "INSERT INTO payment_transactions (user_id, transaction_id, amount, currency, status)
+         VALUES (?, ?, ?, 'RUB', 'pending')"
+    )->execute([$userId, $transactionId, $amount]);
+    $signature = md5(MNT_ID . $transactionId . $amount . MNT_CURRENCY . MNT_TEST_MODE . MNT_DAT_KEY);
+    $payUrl = MNT_PAY_URL . '?' . http_build_query([
+        'MNT_ID'             => MNT_ID,
+        'MNT_TRANSACTION_ID' => $transactionId,
+        'MNT_AMOUNT'         => $amount,
+        'MNT_CURRENCY_CODE'  => MNT_CURRENCY,
+        'MNT_TEST_MODE'      => MNT_TEST_MODE,
+        'MNT_SIGNATURE'      => $signature,
+    ]);
+    safeJsonExit(['status' => 'success', 'pay_url' => $payUrl, 'transaction_id' => $transactionId]);
+}
+
 // --- СОХРАНЕНИЕ НАСТРОЕК ---
 if ($action === 'save_settings') {
     $category     = normalizeCategory($_POST['category'] ?? '');
-    $userId       = (int)($_POST['user_id'] ?? 1);
+    $userId       = getEffectiveUserId();
     $companyName  = $_POST['company_name'] ?? '';
     $widgetTitle  = $_POST['widget_title'] ?? '';
     $greeting     = $_POST['greeting'] ?? '';
@@ -420,7 +660,7 @@ if ($action === 'get_settings') {
 // --- ОЧИСТКА КАТЕГОРИИ ---
 if ($action === 'clear_category') {
     $category = normalizeCategory($_POST['category'] ?? '');
-    $userId   = (int)($_POST['user_id'] ?? 1);
+    $userId   = getEffectiveUserId();
     $pdo->prepare("DELETE FROM ai_knowledge_base WHERE category = ? AND user_id = ?")->execute([$category, $userId]);
     $pdo->prepare("DELETE FROM ai_memory WHERE category = ? AND user_id = ?")->execute([$category, $userId]);
     $pdo->prepare("DELETE FROM ai_category_settings WHERE category = ? AND user_id = ?")->execute([$category, $userId]);
@@ -430,7 +670,7 @@ if ($action === 'clear_category') {
 // --- СПИСОК ФАЙЛОВ ---
 if ($action === 'get_files_list') {
     $category = normalizeCategory($_POST['category'] ?? '');
-    $userId   = (int)($_POST['user_id'] ?? 1);
+    $userId   = getEffectiveUserId();
     $stmt = $pdo->prepare(
         "SELECT source, COUNT(*) as chunks, MAX(created_at) as last_updated
          FROM ai_knowledge_base WHERE category = ? AND user_id = ?
@@ -444,7 +684,7 @@ if ($action === 'get_files_list') {
 if ($action === 'get_chunks') {
     $category = normalizeCategory($_POST['category'] ?? '');
     $source   = $_POST['source'] ?? '';
-    $userId   = (int)($_POST['user_id'] ?? 1);
+    $userId   = getEffectiveUserId();
     $stmt = $pdo->prepare(
         "SELECT id, content, LENGTH(content) as len
          FROM ai_knowledge_base WHERE category = ? AND source = ? AND user_id = ?
@@ -458,7 +698,7 @@ if ($action === 'get_chunks') {
 if ($action === 'delete_file') {
     $category = normalizeCategory($_POST['category'] ?? '');
     $source   = $_POST['source'] ?? '';
-    $userId   = (int)($_POST['user_id'] ?? 1);
+    $userId   = getEffectiveUserId();
     $pdo->prepare(
         "DELETE FROM ai_knowledge_base WHERE category = ? AND source = ? AND user_id = ?"
     )->execute([$category, $source, $userId]);
@@ -470,7 +710,7 @@ if ($action === 'delete_file') {
 // =========================================================================
 if ($action === 'import') {
     $category = normalizeCategory($_POST['category'] ?? 'default');
-    $userId   = (int)($_POST['user_id'] ?? 1);
+    $userId   = getEffectiveUserId();
 
     if (empty($_FILES) && empty($_POST['content']) && isset($_SERVER['CONTENT_LENGTH'])) {
         safeJsonExit(['status' => 'error', 'message' => 'Файлы слишком большие!']);
