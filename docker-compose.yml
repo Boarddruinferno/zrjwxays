@@ -1,6 +1,53 @@
 version: '3.8'
 
 services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai_hub_app
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    volumes:
+      - .:/var/www/html
+    environment:
+      - DB_HOST=db
+      - DB_USER=airag
+      - DB_PASS=sA3rM3fI0f
+      - DB_NAME=airag
+      - QDRANT_HOST=http://qdrant_ai_hub
+      - QDRANT_PORT=6333
+      # Embedding API (override to use OpenAI, Jina, etc.)
+      # - EMBEDDING_API_URL=https://api.openai.com/v1/embeddings
+      # - EMBEDDING_MODEL=text-embedding-ada-002
+      # - EMBEDDING_API_KEY=sk-...
+    depends_on:
+      db:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+
+  db:
+    image: mariadb:10.6
+    container_name: ai_hub_db
+    restart: unless-stopped
+    ports:
+      - "3306:3306"
+    environment:
+      MARIADB_ROOT_PASSWORD: rootpass
+      MARIADB_DATABASE: airag
+      MARIADB_USER: airag
+      MARIADB_PASSWORD: sA3rM3fI0f
+    volumes:
+      - db_data:/var/lib/mysql
+      - ./docker-entrypoint-initdb.d:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1", "-u", "root", "--password=rootpass"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   qdrant:
     image: qdrant/qdrant:latest
     container_name: qdrant_ai_hub
@@ -18,5 +65,7 @@ services:
           memory: 512M
 
 volumes:
+  db_data:
+    driver: local
   qdrant_data:
     driver: local
