@@ -30,11 +30,11 @@ define('DEEPSEEK_INPUT_PRICE_USD', 0.000014);
 define('DEEPSEEK_OUTPUT_PRICE_USD', 0.000028);
 
 // --- PayAnyWay ---
-define('MNT_ID', getenv('MNT_ID') ?: '');
-define('MNT_DAT_KEY', getenv('MNT_DAT_KEY') ?: '');
+define('MNT_ID', getenv('MNT_ID') ?: '76986940');
+define('MNT_DAT_KEY', getenv('MNT_DAT_KEY') ?: '12345');
 define('MNT_TEST_MODE', getenv('MNT_TEST_MODE') ?: '0');
 define('MNT_CURRENCY', 'RUB');
-define('MNT_PAY_URL', getenv('MNT_PAY_URL') ?: 'https://www.payanyway.ru/assistant.htm');
+define('MNT_PAY_URL', getenv('MNT_PAY_URL') ?: 'https://assistant.moneta.ru/b9043cbd-97bc-4b9d-b019-c85c07696e9e/card');
 
 // --- Настройки системы ---
 ini_set('display_errors', 0);
