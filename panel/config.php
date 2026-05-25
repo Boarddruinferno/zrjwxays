@@ -1,0 +1,289 @@
+<?php
+/**
+ * config.php — ЯДРО СИСТЕМЫ (SaaS Multi-Tenant)
+ * PDO/MySQL, мультитенантность, биллинг, Qdrant
+ */
+
+// --- Настройки базы данных ---
+define('DB_HOST', getenv('DB_HOST') ?: 'localhost');
+define('DB_USER', getenv('DB_USER') ?: 'airag');
+define('DB_PASS', getenv('DB_PASS') ?: 'sA3rM3fI0f');
+define('DB_NAME', getenv('DB_NAME') ?: 'airag');
+
+// --- Настройки Админки ---
+define('ADMIN_LOGIN', getenv('ADMIN_LOGIN') ?: 'admin');
+define('ADMIN_PASS', getenv('ADMIN_PASS') ?: 'sA3rM3fI0f');
+
+// --- API Ключи ---
+define('DEEPSEEK_KEY', getenv('DEEPSEEK_KEY') ?: 'sk-e324aa032b524a4dbedb23f4269d1656');
+
+// --- Qdrant ---
+define('QDRANT_HOST', getenv('QDRANT_HOST') ?: 'http://localhost');
+define('QDRANT_PORT', getenv('QDRANT_PORT') ?: '6333');
+define('QDRANT_COLLECTION', 'ai_knowledge');
+define('EMBEDDING_DIM', 1536);
+
+// --- Биллинг ---
+define('USD_TO_RUB_RATE', (float)(getenv('USD_TO_RUB_RATE') ?: 90.0));
+define('MARGIN_MULTIPLIER', (float)(getenv('MARGIN_MULTIPLIER') ?: 1.5));
+define('DEEPSEEK_INPUT_PRICE_USD', 0.000014);
+define('DEEPSEEK_OUTPUT_PRICE_USD', 0.000028);
+
+// --- PayAnyWay ---
+define('MNT_ID', getenv('MNT_ID') ?: '76986940');
+define('MNT_DAT_KEY', getenv('MNT_DAT_KEY') ?: '12345');
+define('MNT_TEST_MODE', getenv('MNT_TEST_MODE') ?: '0');
+define('MNT_CURRENCY', 'RUB');
+define('MNT_PAY_URL', getenv('MNT_PAY_URL') ?: 'https://assistant.moneta.ru/b9043cbd-97bc-4b9d-b019-c85c07696e9e/card');
+
+// --- Настройки системы ---
+ini_set('display_errors', 0);
+ini_set('log_errors', 1);
+error_reporting(E_ALL);
+
+// --- PDO подключение ---
+try {
+    $dsn = 'mysql:host=' . DB_HOST . ';dbname=' . DB_NAME . ';charset=utf8mb4';
+    $pdo = new PDO($dsn, DB_USER, DB_PASS, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]);
+} catch (PDOException $e) {
+    die(json_encode(['status' => 'error', 'message' => 'Ошибка БД: ' . $e->getMessage()]));
+}
+
+// --- Обратная совместимость: mysqli-обёртка не нужна, всё на PDO ---
+
+// --- АВТОМАТИЧЕСКАЯ МИГРАЦИЯ БАЗЫ ДАННЫХ ---
+$migrations = [
+    // 1. Таблица пользователей (мультитенантность + биллинг)
+    "CREATE TABLE IF NOT EXISTS `users` (
+        `id` INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        `username` VARCHAR(100) NOT NULL UNIQUE,
+        `password_hash` VARCHAR(255) NOT NULL,
+        `email` VARCHAR(255) DEFAULT NULL,
+        `balance` DECIMAL(12,4) NOT NULL DEFAULT 0.0000 COMMENT 'Баланс в рублях',
+        `is_admin` TINYINT(1) NOT NULL DEFAULT 0,
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX `idx_balance` (`balance`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+
+    // 2. Категории привязаны к пользователю
+    "CREATE TABLE IF NOT EXISTS `ai_category_settings` (
+        `id` INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        `user_id` INT UNSIGNED NOT NULL,
+        `category` VARCHAR(50) NOT NULL,
+        `company_name` VARCHAR(100) DEFAULT '',
+        `widget_title` VARCHAR(100) DEFAULT '',
+        `system_prompt` TEXT DEFAULT NULL,
+        `greeting` TEXT DEFAULT NULL,
+        `enable_learning` TINYINT(4) DEFAULT 0,
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY `uk_user_category` (`user_id`, `category`),
+        INDEX `idx_category` (`category`),
+        CONSTRAINT `fk_settings_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+
+    // 3. База знаний (файлы) — привязана к user_id
+    "CREATE TABLE IF NOT EXISTS `ai_knowledge_base` (
+        `id` INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        `user_id` INT UNSIGNED NOT NULL,
+        `category` VARCHAR(50),
+        `content` LONGTEXT,
+        `source` VARCHAR(255),
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FULLTEXT KEY `content_search` (`content`),
+        INDEX `idx_user_cat` (`user_id`, `category`),
+        CONSTRAINT `fk_kb_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+
+    // 4. Память (автообучение) — привязана к user_id
+    "CREATE TABLE IF NOT EXISTS `ai_memory` (
+        `id` INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        `user_id` INT UNSIGNED NOT NULL,
+        `category` VARCHAR(50),
+        `question` TEXT,
+        `answer` TEXT,
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FULLTEXT KEY `memory_search` (`question`, `answer`),
+        INDEX `idx_mem_user_cat` (`user_id`, `category`),
+        CONSTRAINT `fk_mem_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+
+    // 5. Pending memory (LLM-as-a-Judge)
+    "CREATE TABLE IF NOT EXISTS `pending_memory` (
+        `id` INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        `user_id` INT UNSIGNED NOT NULL,
+        `category` VARCHAR(50),
+        `question` TEXT,
+        `answer` TEXT,
+        `status` ENUM('pending','approved','rejected') DEFAULT 'pending',
+        `judge_comment` TEXT DEFAULT NULL,
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX `idx_pm_status` (`status`),
+        INDEX `idx_pm_user` (`user_id`, `category`),
+        CONSTRAINT `fk_pm_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+
+    // 6. Логи токенов — привязаны к user_id
+    "CREATE TABLE IF NOT EXISTS `token_usage` (
+        `id` INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        `user_id` INT UNSIGNED NOT NULL,
+        `category` VARCHAR(50),
+        `request_type` VARCHAR(20),
+        `model_used` VARCHAR(50) DEFAULT NULL,
+        `input_tokens` INT,
+        `output_tokens` INT,
+        `cost_rub` DECIMAL(10,6) DEFAULT 0,
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX `idx_tu_user` (`user_id`),
+        CONSTRAINT `fk_tu_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+
+    // 7. Транзакции оплаты
+    "CREATE TABLE IF NOT EXISTS `payment_transactions` (
+        `id` INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        `user_id` INT UNSIGNED NOT NULL,
+        `transaction_id` VARCHAR(100) NOT NULL UNIQUE,
+        `amount` DECIMAL(12,2) NOT NULL,
+        `currency` VARCHAR(10) DEFAULT 'RUB',
+        `status` ENUM('pending','completed','failed') DEFAULT 'pending',
+        `mnt_operation_id` VARCHAR(100) DEFAULT NULL,
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        `completed_at` TIMESTAMP NULL DEFAULT NULL,
+        INDEX `idx_pt_user` (`user_id`),
+        CONSTRAINT `fk_pt_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+
+    // 8. Qdrant sync log
+    "CREATE TABLE IF NOT EXISTS `qdrant_sync_log` (
+        `id` INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        `knowledge_base_id` INT UNSIGNED DEFAULT NULL,
+        `pending_memory_id` INT UNSIGNED DEFAULT NULL,
+        `qdrant_point_id` VARCHAR(100) NOT NULL,
+        `user_id` INT UNSIGNED NOT NULL,
+        `category` VARCHAR(50),
+        `synced_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX `idx_qs_user` (`user_id`, `category`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+];
+
+foreach ($migrations as $sql) {
+    try {
+        $pdo->exec($sql);
+    } catch (PDOException $e) {
+        error_log('Migration error: ' . $e->getMessage());
+    }
+}
+
+// --- Вспомогательные функции ---
+
+function getUserBalance(PDO $pdo, int $userId): float {
+    $stmt = $pdo->prepare('SELECT balance FROM users WHERE id = ?');
+    $stmt->execute([$userId]);
+    $row = $stmt->fetch();
+    return $row ? (float)$row['balance'] : 0.0;
+}
+
+function deductBalance(PDO $pdo, int $userId, float $amount): bool {
+    $stmt = $pdo->prepare('UPDATE users SET balance = balance - ? WHERE id = ? AND balance >= ?');
+    $stmt->execute([$amount, $userId, $amount]);
+    return $stmt->rowCount() > 0;
+}
+
+function addBalance(PDO $pdo, int $userId, float $amount): bool {
+    $stmt = $pdo->prepare('UPDATE users SET balance = balance + ? WHERE id = ?');
+    $stmt->execute([$amount, $userId]);
+    return $stmt->rowCount() > 0;
+}
+
+function calculateCostRub(int $inputTokens, int $outputTokens): float {
+    $costUsd = ($inputTokens * DEEPSEEK_INPUT_PRICE_USD)
+             + ($outputTokens * DEEPSEEK_OUTPUT_PRICE_USD);
+    return $costUsd * USD_TO_RUB_RATE * MARGIN_MULTIPLIER;
+}
+
+function qdrantUrl(string $path = ''): string {
+    return rtrim(QDRANT_HOST, '/') . ':' . QDRANT_PORT . $path;
+}
+
+function qdrantRequest(string $method, string $path, ?array $body = null): ?array {
+    $ch = curl_init(qdrantUrl($path));
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CUSTOMREQUEST  => $method,
+        CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+        CURLOPT_TIMEOUT        => 10,
+    ]);
+    if ($body !== null) {
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body));
+    }
+    $resp = curl_exec($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($resp === false) return null;
+    return json_decode($resp, true);
+}
+
+function ensureQdrantCollection(): void {
+    $check = qdrantRequest('GET', '/collections/' . QDRANT_COLLECTION);
+    if ($check && isset($check['result']['config'])) return;
+    qdrantRequest('PUT', '/collections/' . QDRANT_COLLECTION, [
+        'vectors' => [
+            'size'     => EMBEDDING_DIM,
+            'distance' => 'Cosine',
+        ],
+    ]);
+}
+
+function getEmbedding(string $text): ?array {
+    $ch = curl_init('https://api.deepseek.com/v1/embeddings');
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST           => true,
+        CURLOPT_HTTPHEADER     => [
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . DEEPSEEK_KEY,
+        ],
+        CURLOPT_POSTFIELDS => json_encode([
+            'model' => 'text-embedding-v1',
+            'input' => mb_substr($text, 0, 8000),
+        ]),
+        CURLOPT_TIMEOUT => 30,
+    ]);
+    $resp = curl_exec($ch);
+    curl_close($ch);
+    if (!$resp) return null;
+    $data = json_decode($resp, true);
+    return $data['data'][0]['embedding'] ?? null;
+}
+
+function searchQdrant(array $vector, int $userId, string $category, int $limit = 5): array {
+    $result = qdrantRequest('POST', '/collections/' . QDRANT_COLLECTION . '/points/search', [
+        'vector' => $vector,
+        'limit'  => $limit,
+        'filter' => [
+            'must' => [
+                ['key' => 'user_id',  'match' => ['value' => $userId]],
+                ['key' => 'category', 'match' => ['value' => $category]],
+            ],
+        ],
+        'with_payload' => true,
+    ]);
+    return $result['result'] ?? [];
+}
+
+function upsertQdrantPoint(string $pointId, array $vector, array $payload): bool {
+    $result = qdrantRequest('PUT', '/collections/' . QDRANT_COLLECTION . '/points', [
+        'points' => [
+            [
+                'id'      => $pointId,
+                'vector'  => $vector,
+                'payload' => $payload,
+            ],
+        ],
+    ]);
+    return $result !== null && isset($result['status']) && $result['status'] === 'ok';
+}
