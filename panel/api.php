@@ -713,54 +713,97 @@ if ($action === 'import') {
     $category = normalizeCategory($_POST['category'] ?? 'default');
     $userId   = getEffectiveUserId();
 
+    error_log("[Import] Started: category=$category, user_id=$userId");
+
     if (empty($_FILES) && empty($_POST['content']) && isset($_SERVER['CONTENT_LENGTH'])) {
-        safeJsonExit(['status' => 'error', 'message' => 'Файлы слишком большие!']);
+        $maxPost = ini_get('post_max_size');
+        error_log("[Import] Upload rejected: CONTENT_LENGTH={$_SERVER['CONTENT_LENGTH']}, post_max_size=$maxPost");
+        safeJsonExit(['status' => 'error', 'message' => "Файлы слишком большие! Лимит: $maxPost"]);
     }
 
-    $count  = 0;
-    $errors = [];
+    $count       = 0;
+    $qdrantCount = 0;
+    $errors      = [];
+
+    // PHP upload error code descriptions
+    $uploadErrors = [
+        UPLOAD_ERR_INI_SIZE   => 'превышает upload_max_filesize (' . ini_get('upload_max_filesize') . ')',
+        UPLOAD_ERR_FORM_SIZE  => 'превышает MAX_FILE_SIZE формы',
+        UPLOAD_ERR_PARTIAL    => 'файл загружен частично',
+        UPLOAD_ERR_NO_FILE    => 'файл не загружен',
+        UPLOAD_ERR_NO_TMP_DIR => 'нет временной директории на сервере',
+        UPLOAD_ERR_CANT_WRITE => 'ошибка записи на диск',
+        UPLOAD_ERR_EXTENSION  => 'загрузка остановлена расширением PHP',
+    ];
 
     if (!empty($_FILES['files']['name'][0])) {
+        $fileCount = count($_FILES['files']['name']);
+        error_log("[Import] Processing $fileCount file(s)");
+
         foreach ($_FILES['files']['tmp_name'] as $k => $tmp) {
-            if ($_FILES['files']['error'][$k] !== 0) {
-                $errors[] = "Ошибка: " . $_FILES['files']['name'][$k];
+            $name    = $_FILES['files']['name'][$k];
+            $errCode = $_FILES['files']['error'][$k];
+
+            if ($errCode !== UPLOAD_ERR_OK) {
+                $reason = $uploadErrors[$errCode] ?? "код ошибки $errCode";
+                $errors[] = "Файл $name: $reason";
+                error_log("[Import] Upload error for '$name': code=$errCode ($reason)");
                 continue;
             }
-            $name = $_FILES['files']['name'][$k];
-            $ext  = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+
+            if (!is_uploaded_file($tmp) || !file_exists($tmp)) {
+                $errors[] = "Файл $name: временный файл недоступен";
+                error_log("[Import] Temp file missing for '$name': $tmp");
+                continue;
+            }
+
+            $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+            error_log("[Import] Parsing '$name' (ext=$ext, size=" . filesize($tmp) . ")");
 
             // Удаляем старые чанки файла
             $pdo->prepare(
                 "DELETE FROM ai_knowledge_base WHERE category = ? AND source = ? AND user_id = ?"
             )->execute([$category, $name, $userId]);
 
-            // Извлекаем текст (MatrixPdfParser для PDF)
+            // Извлекаем текст
             $rawText = '';
-            if ($ext === 'txt')       $rawText = parseTxt($tmp);
-            elseif ($ext === 'pdf')   $rawText = parsePdf($tmp);
-            elseif ($ext === 'docx')  $rawText = parseDocx($tmp);
-            elseif ($ext === 'doc') {
-                $errors[] = "Файл $name: Формат .doc устарел. Сохраните как .docx";
+            try {
+                if ($ext === 'txt')       $rawText = parseTxt($tmp);
+                elseif ($ext === 'pdf')   $rawText = parsePdf($tmp);
+                elseif ($ext === 'docx')  $rawText = parseDocx($tmp);
+                elseif ($ext === 'doc') {
+                    $errors[] = "Файл $name: Формат .doc устарел. Сохраните как .docx";
+                    continue;
+                } else {
+                    $errors[] = "Файл $name: неподдерживаемый формат .$ext";
+                    continue;
+                }
+            } catch (\Throwable $e) {
+                $errors[] = "Файл $name: ошибка парсинга — " . $e->getMessage();
+                error_log("[Import] Parse exception for '$name': " . $e->getMessage());
                 continue;
             }
 
             $rawText = cleanText($rawText);
+            $textLen = mb_strlen($rawText);
+            error_log("[Import] Extracted text from '$name': $textLen chars");
 
-            if (mb_strlen($rawText) < 10) {
-                $errors[] = "Файл $name: текст не найден.";
+            if ($textLen < 10) {
+                $errors[] = "Файл $name: текст не найден (извлечено $textLen символов).";
                 continue;
             }
 
-            // Step 5: Семантический чанкинг (500-1000 символов)
+            // Семантический чанкинг (500-1000 символов)
             $chunks = chunkText($rawText, 500, 1000);
+            $chunkCount = count($chunks);
+            error_log("[Import] '$name': $chunkCount chunk(s) created");
 
             $stmtInsert = $pdo->prepare(
                 "INSERT INTO ai_knowledge_base (user_id, category, content, source)
                  VALUES (?, ?, ?, ?)"
             );
 
-            foreach ($chunks as $chunk) {
-                // Сохраняем текстовый чанк в MySQL
+            foreach ($chunks as $ci => $chunk) {
                 $stmtInsert->execute([$userId, $category, $chunk, $name]);
                 $kbId = $pdo->lastInsertId();
                 $count++;
@@ -769,7 +812,7 @@ if ($action === 'import') {
                 $vector = getEmbedding($chunk);
                 if ($vector !== null) {
                     $pointId = 'kb_' . $kbId;
-                    upsertQdrantPoint($pointId, $vector, [
+                    $ok = upsertQdrantPoint($pointId, $vector, [
                         'user_id'  => $userId,
                         'category' => $category,
                         'text'     => $chunk,
@@ -777,11 +820,13 @@ if ($action === 'import') {
                         'type'     => 'knowledge_base',
                         'kb_id'    => (int)$kbId,
                     ]);
-                    // Логируем синхронизацию
-                    $pdo->prepare(
-                        "INSERT INTO qdrant_sync_log (knowledge_base_id, qdrant_point_id, user_id, category)
-                         VALUES (?, ?, ?, ?)"
-                    )->execute([$kbId, $pointId, $userId, $category]);
+                    if ($ok) {
+                        $qdrantCount++;
+                        $pdo->prepare(
+                            "INSERT INTO qdrant_sync_log (knowledge_base_id, qdrant_point_id, user_id, category)
+                             VALUES (?, ?, ?, ?)"
+                        )->execute([$kbId, $pointId, $userId, $category]);
+                    }
                 }
             }
         }
@@ -792,6 +837,8 @@ if ($action === 'import') {
         $rawText = cleanText($_POST['content']);
         $chunks  = chunkText($rawText, 500, 1000);
         $source  = 'manual_' . date('Y-m-d_H:i');
+        error_log("[Import] Manual text: " . count($chunks) . " chunk(s)");
+
         $stmtInsert = $pdo->prepare(
             "INSERT INTO ai_knowledge_base (user_id, category, content, source)
              VALUES (?, ?, ?, ?)"
@@ -804,7 +851,7 @@ if ($action === 'import') {
             $vector = getEmbedding($chunk);
             if ($vector !== null) {
                 $pointId = 'kb_' . $kbId;
-                upsertQdrantPoint($pointId, $vector, [
+                $ok = upsertQdrantPoint($pointId, $vector, [
                     'user_id'  => $userId,
                     'category' => $category,
                     'text'     => $chunk,
@@ -812,13 +859,18 @@ if ($action === 'import') {
                     'type'     => 'knowledge_base',
                     'kb_id'    => (int)$kbId,
                 ]);
+                if ($ok) $qdrantCount++;
             }
         }
     }
 
+    error_log("[Import] Done: $count chunk(s) in MySQL, $qdrantCount vector(s) in Qdrant, " . count($errors) . " error(s)");
+
     $msg = "Загружено $count фрагментов.";
+    if ($qdrantCount > 0) $msg .= " Векторов в Qdrant: $qdrantCount.";
+    if ($count > 0 && $qdrantCount === 0) $msg .= " Эмбеддинги не сгенерированы (проверьте API ключ и модель).";
     if (!empty($errors)) $msg .= " Ошибки: " . implode("; ", $errors);
-    safeJsonExit(['status' => 'success', 'message' => $msg]);
+    safeJsonExit(['status' => $count > 0 ? 'success' : 'error', 'message' => $msg]);
 }
 
 // =========================================================================

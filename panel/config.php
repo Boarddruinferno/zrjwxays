@@ -210,54 +210,104 @@ function qdrantUrl(string $path = ''): string {
 }
 
 function qdrantRequest(string $method, string $path, ?array $body = null): ?array {
-    $ch = curl_init(qdrantUrl($path));
+    $url = qdrantUrl($path);
+    $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_CUSTOMREQUEST  => $method,
         CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
-        CURLOPT_TIMEOUT        => 10,
+        CURLOPT_TIMEOUT        => 15,
+        CURLOPT_CONNECTTIMEOUT => 5,
     ]);
     if ($body !== null) {
         curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body));
     }
     $resp = curl_exec($ch);
     $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlErr = curl_error($ch);
     curl_close($ch);
-    if ($resp === false) return null;
+    if ($resp === false) {
+        error_log("[Qdrant] cURL error on $method $url: $curlErr");
+        return null;
+    }
+    if ($code >= 400) {
+        error_log("[Qdrant] HTTP $code on $method $url: $resp");
+    }
     return json_decode($resp, true);
 }
 
 function ensureQdrantCollection(): void {
+    static $checked = false;
+    if ($checked) return;
     $check = qdrantRequest('GET', '/collections/' . QDRANT_COLLECTION);
-    if ($check && isset($check['result']['config'])) return;
-    qdrantRequest('PUT', '/collections/' . QDRANT_COLLECTION, [
+    if ($check && isset($check['result']['config'])) {
+        $checked = true;
+        return;
+    }
+    $res = qdrantRequest('PUT', '/collections/' . QDRANT_COLLECTION, [
         'vectors' => [
             'size'     => EMBEDDING_DIM,
             'distance' => 'Cosine',
         ],
     ]);
+    if ($res && isset($res['status']) && $res['status'] === 'ok') {
+        error_log('[Qdrant] Collection ' . QDRANT_COLLECTION . ' created (dim=' . EMBEDDING_DIM . ')');
+        $checked = true;
+    } else {
+        error_log('[Qdrant] Failed to create collection: ' . json_encode($res));
+    }
 }
 
+/**
+ * Generate embedding vector via DeepSeek API.
+ * Falls back to null with logged warning on any failure.
+ */
 function getEmbedding(string $text): ?array {
-    $ch = curl_init('https://api.deepseek.com/v1/embeddings');
+    $truncated = mb_substr($text, 0, 8000);
+    if (mb_strlen($truncated) < 5) {
+        error_log('[Embedding] Text too short to embed, skipping');
+        return null;
+    }
+
+    $url = rtrim(getenv('EMBEDDING_API_URL') ?: 'https://api.deepseek.com/v1/embeddings', '/');
+    $model = getenv('EMBEDDING_MODEL') ?: 'text-embedding-v1';
+    $apiKey = getenv('EMBEDDING_API_KEY') ?: DEEPSEEK_KEY;
+
+    $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_POST           => true,
         CURLOPT_HTTPHEADER     => [
             'Content-Type: application/json',
-            'Authorization: Bearer ' . DEEPSEEK_KEY,
+            'Authorization: Bearer ' . $apiKey,
         ],
         CURLOPT_POSTFIELDS => json_encode([
-            'model' => 'text-embedding-v1',
-            'input' => mb_substr($text, 0, 8000),
+            'model' => $model,
+            'input' => $truncated,
         ]),
-        CURLOPT_TIMEOUT => 30,
+        CURLOPT_TIMEOUT        => 30,
+        CURLOPT_CONNECTTIMEOUT => 10,
     ]);
     $resp = curl_exec($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlErr = curl_error($ch);
     curl_close($ch);
-    if (!$resp) return null;
+
+    if ($resp === false) {
+        error_log("[Embedding] cURL error: $curlErr (url=$url, model=$model)");
+        return null;
+    }
+    if ($httpCode !== 200) {
+        error_log("[Embedding] HTTP $httpCode from $url (model=$model): $resp");
+        return null;
+    }
+
     $data = json_decode($resp, true);
-    return $data['data'][0]['embedding'] ?? null;
+    $vector = $data['data'][0]['embedding'] ?? null;
+    if ($vector === null) {
+        error_log('[Embedding] No embedding in response: ' . mb_substr($resp, 0, 500));
+    }
+    return $vector;
 }
 
 function searchQdrant(array $vector, int $userId, string $category, int $limit = 5): array {
@@ -275,15 +325,37 @@ function searchQdrant(array $vector, int $userId, string $category, int $limit =
     return $result['result'] ?? [];
 }
 
+/**
+ * Generate a deterministic UUID v5 from a string key (namespace: URL OID).
+ */
+function generatePointUuid(string $key): string {
+    $ns = "\x6b\xa7\xb8\x10\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8";
+    $hash = sha1($ns . $key);
+    return sprintf(
+        '%s-%s-%s-%s-%s',
+        substr($hash, 0, 8),
+        substr($hash, 8, 4),
+        '5' . substr($hash, 13, 3),
+        dechex(hexdec(substr($hash, 16, 2)) & 0x3f | 0x80) . substr($hash, 18, 2),
+        substr($hash, 20, 12)
+    );
+}
+
 function upsertQdrantPoint(string $pointId, array $vector, array $payload): bool {
+    ensureQdrantCollection();
+    $uuid = generatePointUuid($pointId);
     $result = qdrantRequest('PUT', '/collections/' . QDRANT_COLLECTION . '/points', [
         'points' => [
             [
-                'id'      => $pointId,
+                'id'      => $uuid,
                 'vector'  => $vector,
                 'payload' => $payload,
             ],
         ],
     ]);
-    return $result !== null && isset($result['status']) && $result['status'] === 'ok';
+    $ok = $result !== null && isset($result['status']) && $result['status'] === 'ok';
+    if (!$ok) {
+        error_log('[Qdrant] upsert failed for point ' . $pointId . ' (uuid=' . $uuid . '): ' . json_encode($result));
+    }
+    return $ok;
 }
