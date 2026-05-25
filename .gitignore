@@ -1,0 +1,5 @@
+/vendor/
+.env
+*.log
+billing/logs/*.log
+composer.lock
