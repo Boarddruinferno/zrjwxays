@@ -44,7 +44,7 @@ if (!$user) {
 }
 
 // --- Генерация transaction ID с префиксом ---
-$transactionId = 'bot_' . time() . '_' . $userId;
+$transactionId = 'srv3_' . time() . '_' . $userId;
 
 // --- Сохранение транзакции в БД ---
 $stmt = $pdo->prepare(
@@ -60,6 +60,7 @@ $currency   = MNT_CURRENCY;
 $testMode   = MNT_TEST_MODE;
 $mntDatKey  = MNT_DAT_KEY;
 
+$amount = number_format($amount, 2, '.', '');
 $signatureString = $mntId . $transactionId . $amount . $currency . $testMode . $mntDatKey;
 $signature       = md5($signatureString);
 

@@ -599,16 +599,17 @@ if ($action === 'init_client_topup') {
     if ($amount < 100) {
         safeJsonExit(['status' => 'error', 'message' => 'Минимальная сумма 100 рублей'], 400);
     }
-    $transactionId = 'bot_' . time() . '_' . $userId;
+    $transactionId = 'srv3_' . time() . '_' . $userId;
+    $amountFormatted = number_format($amount, 2, '.', '');
     $pdo->prepare(
         "INSERT INTO payment_transactions (user_id, transaction_id, amount, currency, status)
          VALUES (?, ?, ?, 'RUB', 'pending')"
-    )->execute([$userId, $transactionId, $amount]);
-    $signature = md5(MNT_ID . $transactionId . $amount . MNT_CURRENCY . MNT_TEST_MODE . MNT_DAT_KEY);
+    )->execute([$userId, $transactionId, $amountFormatted]);
+    $signature = md5(MNT_ID . $transactionId . $amountFormatted . MNT_CURRENCY . MNT_TEST_MODE . MNT_DAT_KEY);
     $payUrl = MNT_PAY_URL . '?' . http_build_query([
         'MNT_ID'             => MNT_ID,
         'MNT_TRANSACTION_ID' => $transactionId,
-        'MNT_AMOUNT'         => $amount,
+        'MNT_AMOUNT'         => $amountFormatted,
         'MNT_CURRENCY_CODE'  => MNT_CURRENCY,
         'MNT_TEST_MODE'      => MNT_TEST_MODE,
         'MNT_SIGNATURE'      => $signature,

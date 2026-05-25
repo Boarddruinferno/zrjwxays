@@ -66,8 +66,8 @@ if (strtolower($mntSignature) !== strtolower($expectedSignature)) {
     exit;
 }
 
-// --- Проверка транзакции с префиксом bot_ ---
-if (strpos($mntTransactionId, 'bot_') !== 0) {
+// --- Проверка транзакции с префиксом srv3_ ---
+if (strpos($mntTransactionId, 'srv3_') !== 0) {
     http_response_code(400);
     header('Content-Type: text/plain; charset=utf-8');
     echo 'FAIL: Invalid transaction prefix';
